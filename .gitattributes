@@ -1,0 +1,4 @@
+# 统一用 LF：检出时不再按 core.autocrlf 转成 CRLF。
+# 这样 Windows 与 Linux/macOS 的工作区一致，
+# pre-commit 的 mixed-line-ending（--fix=lf）也不会在 Windows 上改写整个工作区。
+* text=auto eol=lf
