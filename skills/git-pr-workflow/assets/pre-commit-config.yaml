@@ -1,0 +1,30 @@
+# 便携版 pre-commit 配置：目标仓库没有 .pre-commit-config.yaml 时使用。
+#
+# 只包含与具体语言格式化器无关的通用检查，不会重排 import 或改写代码风格，
+# 放进任何仓库都安全。需要“按仓库自己的规则格式化”时，用仓库自己的配置。
+#
+# 用法（在目标仓库根目录执行；<path> 换成本文件的实际位置）：
+#
+#   pre-commit run --config <path>/pre-commit-config.yaml --files $(git diff --name-only --cached)
+#
+# pre-commit 没有“只检查不修复”的模式：会修的钩子直接改工作区文件，
+# 修复后需要 git add -u 重新暂存，再跑一遍直到全部 Passed。
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+        args: [--fix=no]
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-ast
+      - id: check-added-large-files
+        args: [--maxkb=1500]
+      - id: check-merge-conflict
+      - id: check-shebang-scripts-are-executable
+      - id: check-case-conflict
+      - id: detect-private-key
+      - id: debug-statements
