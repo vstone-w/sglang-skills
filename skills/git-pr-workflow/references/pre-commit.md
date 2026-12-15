@@ -70,6 +70,7 @@ pre-commit run --config <skill 目录>/assets/pre-commit-config.yaml --files $(g
 | Windows 上 `mixed-line-ending --fix=lf` 把整个工作区都改了，`git status` 出现大量“已修改” | 这个钩子把“存在非 LF 行”一律判失败并改写，纯 CRLF 文件也不例外；而 `core.autocrlf=true` 的机器检出的正是 CRLF | 给仓库加 `.gitattributes`（`* text=auto eol=lf`）并重新检出；没有 `.gitattributes` 的仓库改用 `--fix=no` |
 | `git commit` 时不触发钩子 | `.git/hooks/pre-commit` 没装上，或它指向的解释器已被移动、卸载 | 重新 `pre-commit install` |
 | 需要临时跳过一个钩子 | 有正当理由 | `SKIP=<hook-id> git commit`，并在 PR 里写明原因。`--no-verify` 会跳过全部钩子，只在维护者要求时使用 |
+| `codespell` 把专有名词报成拼写错误（如 `CANN ==> CAN`） | 词不在它的词典里 | 把词加进 `.pre-commit-config.yaml` 里 codespell 的 `--ignore-words-list`；不要改写专有名词，也不要用 `SKIP` 绕过 |
 
 ## 读一份 pre-commit 配置
 

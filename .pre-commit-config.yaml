@@ -42,4 +42,6 @@ repos:
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.1
     hooks:
+      # CANN 是昇腾的计算架构名，codespell 会把它当成 CAN 的拼写错误
       - id: codespell
+        args: [--ignore-words-list=cann]
