@@ -2,7 +2,7 @@
 
 ## 换了软件栈怎么对应
 
-案例里的名字属于 Ascend 上的 sglang 分支。到了新的栈，按下面八类去找到对应物，再套用后面的扫描方法：
+案例里的名字属于 Ascend 上的 sglang 分支。到了新的栈，按下面十类去找到对应物，再套用后面的扫描方法：
 
 | 类别 | 控制什么 | 到哪里找 |
 | --- | --- | --- |
@@ -14,6 +14,8 @@
 | 聚合与节奏 | 等多久把新到的请求合成一波；prefill 多久插一次 decode | 调度器相关的环境变量与参数 |
 | 卸载与放置 | 哪些权重放设备、哪些放主机 | 卸载或放置类参数 |
 | 并行 | TP、DP、EP 的规模 | 启动参数 |
+| prefill 的实现路径 | MoE 的 prefill 走哪条路径、是否与 decode 共用缓冲；快实现覆盖哪些批次模式 | MoE 后端配置参数；实现开关 |
+| 主机缓存 | L3 / HiCache 开不开、容量比例、写策略、预取策略、存储后端 | 启动参数里的分层缓存一组；存储目录的环境变量 |
 
 找法：启动参数的 `--help`，代码里带前缀的环境变量（案例中是 `SGL_`、`SGLANG_NPU_`），以及同系列分支的提交记录。先在代码里确认参数的语义和取值范围，再动它。上游 sglang 的现成对应见下一节。
 
@@ -115,7 +117,9 @@ Decode batch. #running-req: 233, #token: 370959, token usage: 0.82, cuda graph: 
 | 内存分配比例 | 每次加 0.01 | 启动后剩余显存；是否 OOM | 剩余显存降到预留量、还没 OOM 的最后一档 |
 | 图捕获的最大 batch | 覆盖到稳态 batch 以上，留一些余量 | 调度日志里的 `cuda graph` 是否为真；显存 | 稳态 batch 全部走图的最小值 |
 | 聚合窗口 | 对照客户端到达曲线，在首批请求的到达时间附近取值 | 每波的新请求数、整轮时长、平均 TPOT | 波次形态稳定、整轮最短 |
-| prefill 与 decode 的间隔 | 在默认值上下各取两档 | 平均 TPOT 与吞吐 | TPOT 在线内的最激进值 |
+| prefill 与 decode 的间隔 | 先用 `step_budget.py prefill` 按约束算出最小间隔，再在它上下各取两档 | Mean TPOT 与吞吐；每秒轮数与每轮请求数；TTFT | TPOT 在线内、TTFT 可接受的最小值 |
+| 分块大小（prefill 受限时） | 从小到大，每档约翻倍 | 单请求的 prefill 时间、TTFT、是否 OOM | 不 OOM 的最大一档，或 TTFT 不再明显下降的那一档 |
+| 主机缓存换入 | 只试开与关 | 命中率、存储层命中的 token 数、带换入的请求数、换入耗时 | 三样证据对得上，且 TTFT 在约束内 |
 | 卸载与放置 | 只试放设备与放主机两档 | 剩余显存；读取开销的微基准 | 显存够下一步用为止 |
 
 先扫划定约束的参数，再扫最大化目标的参数。例如目标是“TPOT 不超过 20 ms 时吞吐最高”：先把决定单步耗时的参数扫到 TPOT 刚好在线内，再扫并发。反过来做，每换一次并发都要把前面的参数重调一遍。
@@ -128,11 +132,11 @@ scenario,param,throughput_tps,tpot_ms,accept_len,note
 16K/1K 非稳态,448,18805.7,19.9,7.5,第二次
 ```
 
-## 案例实测值
+## 案例一的实测值
 
 口径：16K 与 64K 各一个服务脚本，各自承载非稳态与稳态两个压测场景。
 
-| 类别 | 案例中的参数 | 16K 场景 | 64K 场景 | 超线或出错时的表现 |
+| 类别 | 案例一的参数 | 16K 场景 | 64K 场景 | 超线或出错时的表现 |
 | --- | --- | --- | --- | --- |
 | 并发与请求数 | 启动并发 C；压测请求数 N | 非稳态 448 / 448；稳态 448 / 1536 | 非稳态 416 / 416；稳态 384 / 1536 | 并发 480 或 512 时 TPOT 21–22 ms |
 | 上下文与 KV 池 | `--context-length`；`--max-total-tokens` | 20,480；163,840 | 69,632；196,608 | 池太小：请求卡在队列；池太大：OOM |
@@ -146,6 +150,24 @@ scenario,param,throughput_tps,tpot_ms,accept_len,note
 | KV 写入 | `SGLANG_NPU_USE_SCATTER_PA_KV_CACHE` | 1 | 0 | |
 | 卸载 | `--engram-config` | `{"placement":"cpu","replication":"per_node"}` | 同左 | 放设备：每 die +11 GB，预热 OOM |
 
+## 案例二的实测值
+
+口径：128K 输入、1K 输出，两个场景各一个服务脚本。场景一 100% 命中；场景二 90% 命中，其余从 L3 换入。参数名是 `Ascend/sglang` `release/20261215` 分支上的。
+
+| 类别 | 参数 | 场景一 | 场景二 | 超线或出错时的表现 |
+| --- | --- | --- | --- | --- |
+| 投机解码 | `--speculative-dspark-block-size`；`--speculative-num-draft-tokens` | 7 / 8 | 5 / 6 | 7/8 并发 264：20.12 ms，越线；接受长度在运行间 7.14–7.56 波动 |
+| prefill 与 decode 的间隔 | `--prefill-decode-interval` | 17 | 0 | 7/8 用 13：并发 232 起越线；5/6 用 13 或 28：越线 |
+| 并发 | 压测并发 | 256 | 2 | 并发 264：越线 |
+| 分块 | `--chunked-prefill-size` | 4096，即每 rank 256 | 40960，即每 rank 2,560 | 每 rank 4,096：第一步 OOM；fused prefill 下每 rank 1,024 就在图捕获时 OOM |
+| MoE 路径 | `--moe-ascend-ops-config` | prefill 与 decode 均 `fused_op` | prefill `alltoallv`，decode `fused_op` | prefill 用 `fused_op` 时分块开不上去，两条路径共用 EP 缓冲 |
+| decode 图与分发上限 | `--cuda-graph-bs-decode`；`SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | `1 4 8 12 14 16 18 20`；160 | `1 2 4`；32 | |
+| 索引重打分 | 当时的开关是 `SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER` 加补丁里的 `SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER`；上游 #1577 之后合并为 `SGLANG_NPU_DSV41_PAGED_INDEXER` | 开 | 开 | 不开：cached-extend 步每 128 行多 165 ms，同配置 22.26 ms，越线 |
+| 多流 | `SGLANG_NPU_USE_MULTI_STREAM` | 1 | 1 | |
+| 其他开关 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM`；`SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT`；分发上限 256 | 不需要 | 开着 `FUSED_GMM`，没有单独消融 | 前两项加分发上限 256 合起来只多 1.0% 吞吐，TPOT 相同 |
+| bounded replay | `--no-enable-decoder-swa-bounded-replay` | 关 | 关 | |
+| L3（HiCache） | `--enable-hierarchical-cache --hicache-ratio 1.15 --hicache-io-backend kernel_ascend --hicache-mem-layout page_first --hicache-write-policy write_through --hicache-storage-backend file --hicache-storage-prefetch-policy wait_complete` | 不开 | 开 | 换入 117,888 token（每 rank 1.67 GB）用 0.8–1.0 s |
+
 ## 禁区清单
 
 | 开关或改动 | 结论 | 原因 |
@@ -158,5 +180,10 @@ scenario,param,throughput_tps,tpot_ms,accept_len,note
 | 小矩阵 `wq_a`、`wkv`、`gate` 换 FRACTAL_NZ | 回退 | 微基准 0.98 倍，负收益；只对 `wo_b` 与 `lm_head` 做 |
 | `DISPATCH_TOKENS=256` 配并发 480 或 512 | 不要 | TPOT 冲到 21–22 ms，越过 20 ms 红线 |
 | `PD_MIN_BS=18` | 不要 | 首波连续 15 次 prefill，草稿接受率崩 |
+| fused MoE 的 prefill 配每 rank 分块 ≥ 1,024（案例二） | 不要 | prefill 与 decode 共用 EP 缓冲，图捕获时 OOM；prefill 改 `alltoallv` |
+| 每 rank 分块 4,096，prefill `alltoallv`、decode 图 bs 1 / 2 / 4（案例二） | 不要 | 第一步需要 4.7 GB 以上，图捕获后只剩 3.6–3.9 GB |
+| 7/8 用 `--prefill-decode-interval 13` 配并发 ≥ 232（案例二） | 不要 | Mean TPOT 20.17 ms 起越线 |
+| 5/6 用间隔 13 或 28（案例二） | 不要 | 21.37 ms（并发 184）；20.43–20.75 ms（并发 224–256），越线 |
+| `SGLANG_OPT_DSV41_A3_PAGED_VERIFY_INDEXER`、`SGLANG_OPT_DSV41_A3_PAGED_EXTEND_INDEXER` | 上游 #1577 之后失效 | 开关合并成了 `SGLANG_NPU_DSV41_PAGED_INDEXER`；旧名字不报错，只是不生效 |
 
-这份清单只对案例的软硬件组合有效：A3、CANN 9.2 B066、代码基线 `f7e3b1a191`。换版本后先验证再引用。每条禁区在新的栈上都可能变成可用，每个可用开关在新版本上也可能是禁区，所以版本号要和清单一起记。
+这份清单只对两个案例各自的软硬件组合有效：案例一是 A3、CANN 9.2 B066、代码基线 `f7e3b1a191`；案例二是 A3、CANN 9.2 B064、代码基线 `3e74375bf4` 加补丁。换版本后先验证再引用。每条禁区在新的栈上都可能变成可用，每个可用开关在新版本上也可能是禁区，所以版本号要和清单一起记。

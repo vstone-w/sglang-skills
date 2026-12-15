@@ -4,7 +4,8 @@
 
     python -m unittest discover -s skills/decode-perf-tuning/scripts/tests -v
 
-用例里的数字取自案例：Ascend A3 上的 DeepSeek-V4.1-Flash 纯 Decode 调优。
+用例里的数字取自两个案例，都是 Ascend A3 上的 DeepSeek-V4.1-Flash：纯 Decode 调优，
+以及 128K 长前缀命中下的 prefill 轮次与主机缓存换入。
 """
 
 from __future__ import annotations
@@ -201,6 +202,70 @@ class AcceptTest(unittest.TestCase):
 
     def test_rising_accept_length_has_negative_cut(self):
         self.assertLess(step_budget.accept(6.15, 7.54).step_cut, 0)
+
+
+class PrefillTest(unittest.TestCase):
+    # 128K 长前缀案例的数字：decode 步 125 ms、接受长度 7.54、一个 prefill 轮次 350 ms
+    CASE = dict(step_ms=125.0, accept_len=7.54, round_ms=350.0)
+
+    def test_interval_mode_reproduces_the_measured_interval(self):
+        result = step_budget.prefill(**self.CASE, interval=17, max_tpot_ms=20)
+        self.assertAlmostEqual(result.pure_tpot_ms, 125 / 7.54, places=6)
+        self.assertAlmostEqual(result.share, 350 / (17 * 125), places=6)
+        self.assertAlmostEqual(
+            result.tpot_ms, (125 / 7.54) / (1 - 350 / 2125), places=6
+        )
+        self.assertAlmostEqual(result.wait_ms, 2125.0)
+        # 约束 20 ms 只允许 prefill 占 17.1% 的时间，间隔 17 是最小的合规值
+        self.assertEqual(result.min_interval, 17)
+        self.assertAlmostEqual(
+            result.max_rounds_per_s, (1 - 125 / 7.54 / 20) * 1000 / 350, places=6
+        )
+        self.assertIsNone(result.max_rate)
+        self.assertIsNone(result.per_round)
+
+    def test_one_step_less_crosses_the_constraint(self):
+        result = step_budget.prefill(**self.CASE, interval=16, max_tpot_ms=20)
+        self.assertGreater(result.tpot_ms, 20)
+        self.assertEqual(result.min_interval, 17)
+
+    def test_measured_round_frequency_gives_requests_per_round(self):
+        result = step_budget.prefill(**self.CASE, rounds_per_s=0.34, rate=9.4, dp=16)
+        self.assertAlmostEqual(result.share, 0.119, places=6)
+        self.assertAlmostEqual(result.per_round, 9.4 / 0.34, places=6)
+        self.assertAlmostEqual(result.per_rank, 9.4 / 0.34 / 16, places=6)
+        self.assertIsNone(result.wait_ms)
+
+    def test_one_round_per_request_caps_the_request_rate(self):
+        # 主机缓存换入的场景：后缀 prefill 一轮 6 s，纯 decode 的 TPOT 约 10.5 ms
+        result = step_budget.prefill(
+            60.9, 5.8, 6000.0, rate=0.09, max_tpot_ms=20, output_len=1024
+        )
+        self.assertAlmostEqual(result.pure_tpot_ms, 10.5, places=6)
+        self.assertAlmostEqual(result.share_limit, 0.475, places=6)
+        self.assertAlmostEqual(result.max_rate, 0.475 / 6, places=6)
+        self.assertAlmostEqual(result.max_tps, 0.475 / 6 * 1024, places=6)
+        self.assertGreater(result.tpot_ms, 20)
+        # 按请求触发时谈不上间隔，也谈不上每轮几条
+        self.assertIsNone(result.min_interval)
+        self.assertIsNone(result.per_round)
+
+    def test_rounds_that_fill_all_time_and_pure_decode_over_the_limit(self):
+        result = step_budget.prefill(**self.CASE, interval=1)
+        self.assertGreater(result.share, 1)
+        self.assertIsNone(result.tpot_ms)
+        result = step_budget.prefill(125.0, 5.8, 350.0, interval=17, max_tpot_ms=20)
+        self.assertLess(result.share_limit, 0)
+        self.assertIsNone(result.min_interval)
+        self.assertIsNone(result.max_rounds_per_s)
+
+    def test_frequency_is_given_one_way(self):
+        with self.assertRaises(ValueError):
+            step_budget.prefill(**self.CASE)
+        with self.assertRaises(ValueError):
+            step_budget.prefill(**self.CASE, interval=17, rounds_per_s=0.3)
+        result = step_budget.prefill(**self.CASE, interval=17, rate=9.4)
+        self.assertAlmostEqual(result.per_round, 9.4 * 17 * 0.125, places=6)
 
 
 class RankRunsTest(unittest.TestCase):
@@ -495,6 +560,80 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("下降 18.4%", proc.stdout)
         self.assertIn("+22.6%", proc.stdout)
+
+    def test_prefill(self):
+        base = [
+            BUDGET_SCRIPT,
+            "prefill",
+            "--step-ms",
+            "125",
+            "--accept-len",
+            "7.54",
+            "--round-ms",
+            "350",
+        ]
+        proc = self.run_script(
+            *base, "--interval", "17", "--max-tpot", "20", "--rate", "9.4", "--dp", "16"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for expected in (
+            "TPOT 16.58 ms",
+            "占用时间 16.5%",
+            "有效 TPOT：19.85 ms",
+            "余量 0.8%",
+            "N 至少 17",
+            "最长等 2.12 s",
+            "每轮带 20.0 条请求",
+            "每个 DP rank 1.25 条",
+        ):
+            self.assertIn(expected, proc.stdout)
+        proc = self.run_script(*base, "--interval", "16", "--max-tpot", "20")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("越线 0.09 ms", proc.stdout)
+        proc = self.run_script(
+            BUDGET_SCRIPT,
+            "prefill",
+            "--step-ms",
+            "60.9",
+            "--accept-len",
+            "5.8",
+            "--round-ms",
+            "6000",
+            "--rate",
+            "0.09",
+            "--max-tpot",
+            "20",
+            "--output-len",
+            "1024",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("越线 2.83 ms", proc.stdout)
+        self.assertIn("请求速率最多 0.0792 条/s，折合输出吞吐 81 tok/s", proc.stdout)
+        self.assertNotIn("N 至少", proc.stdout)
+        proc = self.run_script(*base, "--interval", "1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("占满了全部时间", proc.stdout)
+        proc = self.run_script(
+            BUDGET_SCRIPT,
+            "prefill",
+            "--step-ms",
+            "125",
+            "--accept-len",
+            "5.8",
+            "--round-ms",
+            "350",
+            "--interval",
+            "17",
+            "--max-tpot",
+            "20",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("先降单步耗时或提高接受长度", proc.stdout)
+        proc = self.run_script(*base)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--interval", proc.stderr)
+        proc = self.run_script(*base, "--interval", "0")
+        self.assertEqual(proc.returncode, 2)  # argparse 的参数类型错误
 
     def test_rank(self):
         path = self.csv.write(

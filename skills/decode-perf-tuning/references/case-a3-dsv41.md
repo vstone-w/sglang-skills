@@ -1,4 +1,4 @@
-# 案例：Ascend A3 上的 DeepSeek-V4.1-Flash 纯 Decode 调优
+# 案例一：Ascend A3 上的 DeepSeek-V4.1-Flash 纯 Decode 调优
 
 来源：[vstone-w 的博客](https://vstone-w.github.io/posts/a3-dsv41-pure-decode-tuning/)，2026-12-15。数字保持原文实测值。
 
