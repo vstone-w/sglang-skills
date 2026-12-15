@@ -101,6 +101,7 @@ pytest test/registered/unit/mem_cache/ -v                                 # 本�
 | 目标分支 | `main` | `git ls-remote --symref` |
 | 权限 | 仓库所有者可以直推，其他人先 fork | |
 | 格式化 | 仓库根目录的 `.pre-commit-config.yaml`（基础钩子、isort、ruff、codespell）；`.gitattributes` 统一为 LF | 仓库文件 |
+| 传输方式 | 克隆与推送优先使用 SSH 地址 | README 的贡献约定 |
 | PR 标题 | Conventional Commits；没有 CI 强制，沿用提交历史里“前缀: 中文描述”的风格 | 提交历史 |
 | PR 正文 | 没有 PR 模板；按兜底默认写 Motivation、Modifications、Verification、Checklist | |
 | Skill 目录 | `skills/<name>/SKILL.md`，`name` 必须等于目录名 | README 的目录规划 |

@@ -21,6 +21,7 @@ sglang 学习笔记、技能积累与实验记录。
 ## 贡献
 
 - 从 `main` 切分支开发，通过 PR 合并，不直接推送 `main`。
+- 克隆和推送优先使用 SSH 地址（`git@github.com:<owner>/<repo>.git`）。
 - 提交前运行 `pre-commit run --all-files`（首次使用先 `pre-commit install`），全部通过后再推送。
 - 新文件先 `git add` 再运行 pre-commit，否则不会被检查。
 - PR 标题使用 Conventional Commits，例如 `feat(skills): 新增 git-pr-workflow 技能`。

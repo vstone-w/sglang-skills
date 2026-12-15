@@ -1,6 +1,6 @@
 ---
 name: git-pr-workflow
-description: 从拉代码到 PR 合并的完整 git 贡献工作流：fork/clone、同步上游、建分支、pre-commit 整理格式、逐文件格式与可编译性检查、commit、push、按目标分支规范开 PR、跟进评审。用户提到向 sglang、sglang-skills 或任何 GitHub 仓库贡献代码、提交 PR、拉代码、同步上游、push、pre-commit、格式化、检查能否编译通过时使用，即使没有明说 git。
+description: 从拉代码到 PR 合并的完整 git 贡献工作流：fork/clone、同步上游、建分支、pre-commit 整理格式、逐文件格式与可编译性检查、commit、push、按目标分支规范开 PR、跟进评审，含 SSH key 与令牌的使用规则。用户提到向 sglang、sglang-skills 或任何 GitHub 仓库贡献代码、提交 PR、拉代码、同步上游、push、pre-commit、格式化、检查能否编译通过、SSH key、密钥、令牌、PAT 时使用，即使没有明说 git。
 ---
 
 # git-pr-workflow：从拉代码到 PR 合并
@@ -11,14 +11,27 @@ description: 从拉代码到 PR 合并的完整 git 贡献工作流：fork/clone
 
 下文 `<skill 目录>` 指本技能所在的目录（含 `scripts/`、`assets/`、`references/`），`BASE` 指目标分支在本地的引用：直推流程是 `origin/main`，fork 流程是 `upstream/main`。
 
-## 四条原则
+## 五条原则
 
 1. **规范来自仓库本身。** 每次先做第 0 步的侦察并产出规范卡片，再动手。
 2. **一切经 PR。** 不直接提交或推送到默认分支，改动放在特性分支上。
 3. **推送前过三道门。** `pre-commit run --all-files` 全绿、逐文件格式与可编译性检查通过、PR 标题校验通过。任何一道没过就不推送。
 4. **只报告真实跑过的检查。** 说“编译通过”时要能指出对哪些文件跑了哪条命令、结果如何；跳过的检查要说明跳过了及原因。
+5. **密钥先行，令牌其次。** git 传输优先 SSH；需要令牌时先查本机已有的，不乱要，也不外泄。
 
 push、开 PR、改写历史（rebase、force push）是对外或不可逆的动作：用户在当前任务里明确要求了才做，并且做之前先展示要推送的内容（`git log --oneline "$BASE"..HEAD` 和 `git diff --stat "$BASE"...HEAD`）。
+
+## 凭据与密钥
+
+git 传输优先走 SSH。只有 `gh` 和 REST API 需要令牌，用到时先查本机已经有什么，不让用户重复提供：
+
+1. **先查 SSH key**：`ls ~/.ssh/*.pub` 看有没有公钥，`ssh -T -o BatchMode=yes git@github.com` 看它是否已登记到 GitHub。回显 `Hi <用户名>!` 就可以用。
+2. **没有 key，或 key 没登记**：停下来请用户配置，给出需要执行的命令，等用户完成后再继续。不替用户生成私钥，也不让用户把私钥内容贴进对话。
+3. **SSH 可用**：克隆和推送一律用 `git@github.com:<owner>/<repo>.git`。已有的克隆若是 HTTPS 远端，用 `git remote set-url origin` 切换。
+4. **需要令牌**（开 PR、评论、查 CI）：先查本地，即 `gh auth status`、`git credential fill`（只取用户名这一行）、环境变量 `GH_TOKEN`。有已存的凭据就用；没有就请用户选：安装 `gh` 并执行一次 `gh auth login`，或推送后用比较链接在网页上开 PR，后者不需要本地任何令牌。
+5. **任何时候都不输出密钥**：不打印、不落盘、不提交私钥、令牌、口令。令牌只经管道直接交给要使用它的命令。
+
+盘点、切换远端、查找与使用令牌的完整命令见 [references/credentials.md](references/credentials.md)。
 
 ## 第 0 步：侦察目标仓库的规范
 
@@ -53,16 +66,16 @@ grep -rniE 'sign-?off|DCO|CLA' CONTRIBUTING.md docs                   # 签署�
 有推送权限（自己的仓库、组织内仓库）：
 
 ```bash
-git clone https://github.com/<owner>/<repo>.git
+git clone git@github.com:<owner>/<repo>.git
 cd <repo>
 ```
 
-没有推送权限（例如上游 sglang）：先在 GitHub 上 fork，克隆自己的 fork，再把上游加为 `upstream`：
+没有推送权限（例如上游 sglang）：先在 GitHub 上 fork，克隆自己的 fork，再把上游加为 `upstream`。公开仓库用 SSH 地址同样可以读取：
 
 ```bash
-git clone https://github.com/<你的账号>/sglang.git
+git clone git@github.com:<你的账号>/sglang.git
 cd sglang
-git remote add upstream https://github.com/sgl-project/sglang.git
+git remote add upstream git@github.com:sgl-project/sglang.git
 git fetch upstream
 ```
 
@@ -190,7 +203,7 @@ python <skill 目录>/scripts/check_pr_title.py --repo . "[Fix] attention: Fix K
 gh pr create --base main --head feature/<简短描述> --title "<校验通过的标题>" --body-file pr-body.md
 ```
 
-没装 `gh` 时，推送后用比较链接在网页上创建，标题和正文通过 URL 带过去：
+没装 `gh`，或不想在本机保存令牌时，推送后用比较链接在网页上创建，标题和正文通过 URL 带过去。这条路不需要任何本地令牌：
 
 ```text
 https://github.com/<owner>/<repo>/compare/main...<head-owner>:<分支>?quick_pull=1&title=<URL 编码的标题>&body=<URL 编码的正文>
@@ -206,13 +219,14 @@ https://github.com/<owner>/<repo>/compare/main...<head-owner>:<分支>?quick_pul
 
 ## 收尾汇报
 
-向用户汇报时带上：分支名与提交列表（`git log --oneline "$BASE"..HEAD`）、每项检查的命令与结果、PR 链接、被跳过的检查及原因、以及所有按“兜底默认”做的决定。
+向用户汇报时带上：分支名与提交列表（`git log --oneline "$BASE"..HEAD`）、每项检查的命令与结果、PR 链接、被跳过的检查及原因、所有按“兜底默认”做的决定，以及这次走的是 SSH 还是哪个已存的令牌。
 
 ## 参考文件
 
 | 文件 | 何时读 |
 | --- | --- |
 | [references/sglang.md](references/sglang.md) | 向 sgl-project/sglang 或 sglang-skills 提 PR 之前：核实过的规范卡片、PR 标题规则、CI 触发方式 |
+| [references/credentials.md](references/credentials.md) | 检查 SSH key、把克隆切到 SSH、查找或使用令牌之前 |
 | [references/pre-commit.md](references/pre-commit.md) | 安装 pre-commit、选择运行范围，或 pre-commit 报错、行为不符合预期时 |
 | [references/verification.md](references/verification.md) | 需要判断“编译通过”具体指什么、某种语言或文件类型该怎么验证时 |
 | [assets/pre-commit-config.yaml](assets/pre-commit-config.yaml) | 目标仓库没有自己的 pre-commit 配置时 |
