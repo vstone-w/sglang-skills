@@ -9,8 +9,11 @@
     python step_budget.py hotspots --step-ms 61 --busy-ms 56 --csv hotspots.csv
     python step_budget.py hotspots --step-ms 145 --hotspot "Indexer:11.02:2.53" --hotspot "mHC:8.56:4.63"
     python step_budget.py accept --before 7.54 --after 6.15
+    python step_budget.py prefill --step-ms 125 --accept-len 7.54 --round-ms 350 --interval 17 --max-tpot 20
+    python step_budget.py prefill --step-ms 60.9 --accept-len 5.8 --round-ms 6000 --rate 0.09 --max-tpot 20 --output-len 1024
 
 先跑 ceiling 和 floor：报数超过物理上限，或者下限已经越过约束，说明问题不在参数层面。
+前缀命中、但 prefill 轮次会打断 decode 的负载，再跑 prefill：它算出约束允许的轮次频率。
 hotspots 的输入是“毫秒每步”的热点表，列名 name、before_ms、after_ms；省略 --csv 时从标准输入读取。
 
 换算假设：吞吐、TPOT、单步耗时之间的关系只在满 batch 的稳态段严格成立。
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 import unicodedata
 from dataclasses import dataclass
@@ -46,6 +50,13 @@ def ratio(value: str) -> float:
     number = float(value)
     if not 0 < number <= 1:
         raise argparse.ArgumentTypeError(f"必须是 0 到 1 之间的比例：{value}")
+    return number
+
+
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"必须是正整数：{value}")
     return number
 
 
@@ -450,12 +461,158 @@ def print_accept(result: AcceptImpact, before: float, after: float) -> None:
         print(f"要守住原来的 TPOT：单步耗时必须再降 {result.step_cut:.1%}")
 
 
+# ---------- prefill 轮次 ----------
+
+
+@dataclass
+class Prefill:
+    """prefill 轮次对 decode 的影响。时间单位是毫秒，速率单位是请求每秒。"""
+
+    pure_tpot_ms: float  # 没有 prefill 打扰时的 TPOT
+    rounds_per_s: float  # 每秒发生几个 prefill 轮次
+    share: float  # prefill 轮次占用的时间比例
+    tpot_ms: float | None  # 被轮次打断后的有效 TPOT；轮次占满全部时间时为 None
+    share_limit: float | None  # TPOT 约束允许的最大时间比例；纯 decode 已越线时不为正
+    min_interval: (
+        int | None
+    )  # 满足约束的最小间隔，按“每 N 个 decode 步一轮”估；按请求触发时为 None
+    max_rounds_per_s: float | None  # 满足约束时每秒最多几个轮次
+    max_rate: float | None  # 每个请求各占一轮时，满足约束的最大请求速率
+    max_tps: float | None  # 上面的速率折成的输出吞吐
+    wait_ms: float | None  # 一条请求最长等多久才轮到它的 prefill
+    per_round: float | None  # 平均每个轮次带几条请求
+    per_rank: float | None  # 平均每个 DP rank 的每个轮次带几条请求
+
+
+def prefill(
+    step_ms: float,
+    accept_len: float,
+    round_ms: float,
+    interval: int | None = None,
+    rounds_per_s: float | None = None,
+    rate: float | None = None,
+    max_tpot_ms: float | None = None,
+    dp: int | None = None,
+    output_len: float | None = None,
+) -> Prefill:
+    """估 prefill 轮次把 TPOT 抬高多少，以及约束允许的轮次频率。
+
+    DP attention 下各个 rank 锁步执行：任一 rank 做 prefill，其余 rank 的 decode 都停。
+    所以有效 TPOT ≈ 纯 decode 的 TPOT ÷（1 − prefill 时间占比）。每轮的耗时近似常数，
+    占比只取决于每秒几个轮次。轮次频率有三种给法，对应三类负载：
+    每 N 个 decode 步一轮（interval）；直接给实测的每秒轮数（rounds_per_s）；
+    每个请求各占一轮（rate，不给前两个），比如开了主机缓存、要守 TTFT 的场景。
+    """
+    if interval and rounds_per_s is not None:
+        raise ValueError("--interval 与 --rounds-per-s 只能给一个")
+    if interval:
+        frequency = 1000 / (interval * step_ms)
+    elif rounds_per_s is not None:
+        frequency = rounds_per_s
+    elif rate is not None:
+        frequency = rate
+    else:
+        raise ValueError("轮次频率要给 --interval、--rounds-per-s 或 --rate 之一")
+    pure = step_ms / accept_len
+    share = frequency * round_ms / 1000
+    share_limit = 1 - pure / max_tpot_ms if max_tpot_ms else None
+    feasible = share_limit is not None and share_limit > 0
+    one_round_per_request = interval is None and rounds_per_s is None
+    per_round = rate / frequency if rate and not one_round_per_request else None
+    return Prefill(
+        pure_tpot_ms=pure,
+        rounds_per_s=frequency,
+        share=share,
+        tpot_ms=pure / (1 - share) if share < 1 else None,
+        share_limit=share_limit,
+        min_interval=(
+            math.ceil(round_ms / (share_limit * step_ms))
+            if feasible and not one_round_per_request
+            else None
+        ),
+        max_rounds_per_s=share_limit * 1000 / round_ms if feasible else None,
+        max_rate=(
+            share_limit * 1000 / round_ms
+            if feasible and one_round_per_request
+            else None
+        ),
+        max_tps=(
+            share_limit * 1000 / round_ms * output_len
+            if feasible and one_round_per_request and output_len
+            else None
+        ),
+        wait_ms=interval * step_ms if interval else None,
+        per_round=per_round,
+        per_rank=per_round / dp if per_round is not None and dp else None,
+    )
+
+
+def print_prefill(
+    result: Prefill,
+    step_ms: float,
+    accept_len: float,
+    round_ms: float,
+    max_tpot_ms: float | None,
+    rate: float | None,
+) -> None:
+    print(
+        f"纯 decode：单步 {step_ms:g} ms ÷ 接受长度 {accept_len:g} = TPOT "
+        f"{result.pure_tpot_ms:,.2f} ms"
+    )
+    print(
+        f"prefill 轮次：每秒 {result.rounds_per_s:.3f} 轮，每轮 {round_ms:g} ms，"
+        f"占用时间 {result.share:.1%}"
+    )
+    if result.tpot_ms is None:
+        print(
+            "有效 TPOT：算不出来，prefill 轮次占满了全部时间，decode 几乎没有机会推进。"
+            "加大间隔、降低请求速率，或缩短每轮耗时"
+        )
+    else:
+        line = f"被轮次打断后的有效 TPOT：{result.tpot_ms:,.2f} ms"
+        if max_tpot_ms is not None:
+            margin = 1 - result.tpot_ms / max_tpot_ms
+            if margin >= 0:
+                line += f"，约束 {max_tpot_ms:g} ms，余量 {margin:.1%}"
+            else:
+                line += f"，约束 {max_tpot_ms:g} ms，越线 {result.tpot_ms - max_tpot_ms:,.2f} ms"
+        print(line)
+    if result.share_limit is not None:
+        if result.share_limit <= 0:
+            print(
+                f"纯 decode 的 TPOT 已经不满足约束 {max_tpot_ms:g} ms："
+                "先降单步耗时或提高接受长度，再谈 prefill 轮次"
+            )
+        else:
+            print(
+                f"约束 {max_tpot_ms:g} ms 允许 prefill 最多占用 {result.share_limit:.1%} 的时间："
+                f"每秒最多 {result.max_rounds_per_s:.3f} 轮"
+            )
+            if result.min_interval is not None:
+                print(f"  按“每 N 个 decode 步一轮”估：N 至少 {result.min_interval}")
+            if result.max_rate is not None:
+                line = f"  每个请求各占一轮：请求速率最多 {result.max_rate:.4f} 条/s"
+                if result.max_tps is not None:
+                    line += f"，折合输出吞吐 {result.max_tps:,.0f} tok/s"
+                print(line)
+    if result.wait_ms is not None:
+        print(
+            f"一条请求最长等 {result.wait_ms / 1000:,.2f} s 才轮到它的 prefill，"
+            "再加它自己的 prefill 时间"
+        )
+    if result.per_round is not None:
+        line = f"请求速率 {rate:g} 条/s：平均每轮带 {result.per_round:.1f} 条请求"
+        if result.per_rank is not None:
+            line += f"，每个 DP rank {result.per_rank:.2f} 条"
+        print(line)
+
+
 # ---------- 命令行 ----------
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="调优里的几笔账：物理上限、差距、热点收益、接受长度的影响"
+        description="调优里的几笔账：物理上限、差距、热点收益、接受长度的影响、prefill 轮次"
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -590,6 +747,48 @@ def build_parser() -> argparse.ArgumentParser:
     accept_parser.add_argument(
         "--after", type=positive, required=True, help="改动后的接受长度"
     )
+
+    prefill_parser = commands.add_parser(
+        "prefill", help="prefill 轮次占掉多少时间，约束允许的轮次频率"
+    )
+    prefill_parser.add_argument(
+        "--step-ms",
+        type=positive,
+        required=True,
+        help="没有被 prefill 打扰时的 decode 单步耗时，ms",
+    )
+    prefill_parser.add_argument(
+        "--accept-len",
+        type=positive,
+        required=True,
+        help="每请求每步接受的 token 数，没有投机解码填 1",
+    )
+    prefill_parser.add_argument(
+        "--round-ms",
+        type=positive,
+        required=True,
+        help="一个 prefill 轮次的耗时，ms；从调度日志或 profile 里量",
+    )
+    prefill_parser.add_argument(
+        "--interval", type=positive_int, help="每 N 个 decode 步调度一次 prefill"
+    )
+    prefill_parser.add_argument(
+        "--rounds-per-s",
+        type=positive,
+        help="实测的每秒 prefill 轮数，与 --interval 二选一",
+    )
+    prefill_parser.add_argument(
+        "--rate",
+        type=non_negative,
+        help="请求到达速率，条/s；不给前两个时表示每个请求各占一轮",
+    )
+    prefill_parser.add_argument("--max-tpot", type=positive, help="TPOT 约束，ms")
+    prefill_parser.add_argument("--dp", type=positive_int, help="注意力 DP 的 rank 数")
+    prefill_parser.add_argument(
+        "--output-len",
+        type=positive,
+        help="每个请求的输出 token 数，用来把速率折成吞吐",
+    )
     return parser
 
 
@@ -663,6 +862,25 @@ def main(argv: list[str] | None = None) -> int:
             print_limit(result, args.batch, args.max_tpot, args.accept_len, args.target)
         elif args.command == "hotspots":
             print_budget(Budget(read_hotspots(args), args.step_ms), args.busy_ms)
+        elif args.command == "prefill":
+            print_prefill(
+                prefill(
+                    args.step_ms,
+                    args.accept_len,
+                    args.round_ms,
+                    args.interval,
+                    args.rounds_per_s,
+                    args.rate,
+                    args.max_tpot,
+                    args.dp,
+                    args.output_len,
+                ),
+                args.step_ms,
+                args.accept_len,
+                args.round_ms,
+                args.max_tpot,
+                args.rate,
+            )
         else:
             print_accept(accept(args.before, args.after), args.before, args.after)
     except (ValueError, OSError) as exc:
