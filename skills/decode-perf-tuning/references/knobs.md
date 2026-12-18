@@ -76,7 +76,7 @@ Decode batch. #running-req: 233, #token: 370959, token usage: 0.82, cuda graph: 
 | `token usage` | 大于 0.9 | 经常小于 0.9 且有排队：调小 `--schedule-conservativeness`，例如 0.3；贴顶且频繁出现 `KV cache pool is full. Retract requests.`：调大，例如 1.3。约每分钟回撤一次是正常的 |
 | `cuda graph` | `True` | `False` 说明 batch 超过了捕获上限：调大 `--cuda-graph-max-bs-decode` |
 | `gen throughput` | 和压测报数对得上 | 对不上先查口径（playbook 第 1 类） |
-| `accept len`、`accept rate`（有投机解码时） | 改动前后不降 | 降了就是精度红线，回退 |
+| `accept len`、`accept rate`（有投机解码时） | 固定样本和统计口径，分开记录接受长度和接受比例 | 异常时检查草稿质量、验证块、bonus 记账与步时，另测模型精度 |
 
 开了 DP attention 时，`--schedule-conservativeness` 在启动时会乘以 0.3。以启动日志 `server_args` 里打印的生效值为准，按生效值去调。
 

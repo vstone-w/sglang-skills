@@ -34,14 +34,14 @@ from pathlib import Path
 
 def positive(value: str) -> float:
     number = float(value)
-    if number <= 0:
+    if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError(f"必须是正数：{value}")
     return number
 
 
 def non_negative(value: str) -> float:
     number = float(value)
-    if number < 0:
+    if not math.isfinite(number) or number < 0:
         raise argparse.ArgumentTypeError(f"不能是负数：{value}")
     return number
 
@@ -317,8 +317,8 @@ def _to_ms(text: str) -> float:
         number = float(text)
     except ValueError as exc:
         raise ValueError(f"不是数字：{text}") from exc
-    if number < 0:
-        raise ValueError(f"不能是负数：{text}")
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"需要有限非负数，不能是负数：{text}")
     return number
 
 

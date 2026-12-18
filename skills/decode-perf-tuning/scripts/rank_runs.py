@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -78,12 +79,24 @@ class Group:
         """多次运行的吞吐极差占均值的比例；只跑了一次时为 0。"""
         return (self.max_tps - self.min_tps) / self.mean_tps
 
-    def failures(self, max_tpot: float | None, min_tps: float | None) -> list[str]:
+    def failures(
+        self,
+        max_tpot: float | None,
+        min_tps: float | None,
+        min_runs: int = 1,
+        strict: bool = False,
+    ) -> list[str]:
         """按最差的一次运行判定，返回不满足约束的原因；空列表表示通过。"""
         reasons = []
-        if max_tpot is not None and self.max_tpot > max_tpot:
+        if len(self.runs) < min_runs:
+            reasons.append(f"复测不足 {len(self.runs)}/{min_runs}")
+        if max_tpot is not None and (
+            self.max_tpot > max_tpot or (strict and self.max_tpot == max_tpot)
+        ):
             reasons.append(f"TPOT 超线，最差 {self.max_tpot:g} ms")
-        if min_tps is not None and self.min_tps < min_tps:
+        if min_tps is not None and (
+            self.min_tps < min_tps or (strict and self.min_tps == min_tps)
+        ):
             reasons.append(f"吞吐未达标，最差 {self.min_tps:,.1f} tok/s")
         return reasons
 
@@ -91,9 +104,16 @@ class Group:
 def _number(row: dict, column: str, line: int) -> float:
     text = (row.get(column) or "").strip()
     try:
-        return float(text)
+        value = float(text)
     except ValueError as exc:
         raise ValueError(f"第 {line} 行的 {column} 不是数字：{text!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"第 {line} 行的 {column} 需要有限数值")
+    if column in ("throughput_tps", "tpot_ms") and value <= 0:
+        raise ValueError(f"第 {line} 行的 {column} 需要正数")
+    if column == "accept_len" and value < 0:
+        raise ValueError(f"第 {line} 行的 {column} 不能为负")
+    return value
 
 
 def load(path: Path | None) -> list[Run]:
@@ -110,6 +130,8 @@ def load(path: Path | None) -> list[Run]:
             raise ValueError("缺少列：" + "、".join(missing))
         runs = []
         for line, row in enumerate(reader, 2):
+            if None in row:
+                raise ValueError(f"第 {line} 行有多余的列")
             if not any((value or "").strip() for value in row.values()):
                 continue
             scenario = (row["scenario"] or "").strip()
@@ -122,7 +144,9 @@ def load(path: Path | None) -> list[Run]:
                     param=_number(row, "param", line),
                     throughput=_number(row, "throughput_tps", line),
                     tpot=_number(row, "tpot_ms", line),
-                    accept_len=float(accept_text) if accept_text else None,
+                    accept_len=_number(row, "accept_len", line)
+                    if accept_text
+                    else None,
                     note=(row.get("note") or "").strip(),
                 )
             )
@@ -151,9 +175,15 @@ def choose(
     max_tpot: float | None,
     min_tps: float | None,
     knee_fraction: float,
+    min_runs: int = 1,
+    strict: bool = False,
 ) -> tuple[Group | None, Group | None]:
     """约束内吞吐最高的配置，以及达到它一定比例的最小参数取值。"""
-    feasible = [group for group in groups if not group.failures(max_tpot, min_tps)]
+    feasible = [
+        group
+        for group in groups
+        if not group.failures(max_tpot, min_tps, min_runs, strict)
+    ]
     if not feasible:
         return None, None
     best = max(feasible, key=lambda group: group.mean_tps)
@@ -197,13 +227,22 @@ def print_report(by_scenario: dict[str, list[Group]], args: argparse.Namespace) 
             accept = (
                 f"{group.mean_accept:.2f}" if group.mean_accept is not None else "-"
             )
-            failures = group.failures(args.max_tpot, args.min_tps)
+            failures = group.failures(
+                args.max_tpot, args.min_tps, args.min_runs, args.strict
+            )
             verdict = "通过" if not failures else "不通过：" + "；".join(failures)
             print(
                 f"{group.param:>8g}  {len(group.runs):>4}  {pad(throughput, 36)}"
                 f"  {group.spread:>6.1%}  {pad(tpot, 19)}  {accept:>8}  {verdict}"
             )
-        best, knee = choose(groups, args.max_tpot, args.min_tps, args.knee_fraction)
+        best, knee = choose(
+            groups,
+            args.max_tpot,
+            args.min_tps,
+            args.knee_fraction,
+            args.min_runs,
+            args.strict,
+        )
         if best is None:
             print("约束内最佳：没有配置通过约束")
             status = 1
@@ -224,6 +263,13 @@ def print_report(by_scenario: dict[str, list[Group]], args: argparse.Namespace) 
     return status
 
 
+def positive(value: str) -> float:
+    x = float(value)
+    if not math.isfinite(x) or x <= 0:
+        raise argparse.ArgumentTypeError("需要有限正数")
+    return x
+
+
 def ratio(value: str) -> float:
     number = float(value)
     if not 0 < number <= 1:
@@ -238,8 +284,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "csv", type=Path, nargs="?", help="结果表；省略或写成 - 时读标准输入"
     )
-    parser.add_argument("--max-tpot", type=float, help="TPOT 上限，ms")
-    parser.add_argument("--min-tps", type=float, help="吞吐下限，tok/s")
+    parser.add_argument("--max-tpot", type=positive, help="TPOT 上限，ms")
+    parser.add_argument("--min-tps", type=positive, help="吞吐下限，tok/s")
+    parser.add_argument(
+        "--min-runs", type=int, default=1, help="每个配置参与排名所需的最少独立轮数"
+    )
+    parser.add_argument(
+        "--strict", action="store_true", help="所设的吞吐与 TPOT 门槛均不含等号"
+    )
     parser.add_argument(
         "--knee-fraction",
         type=ratio,
@@ -259,7 +311,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.min_runs < 1:
+        parser.error("--min-runs 必须为正整数")
     path = None if args.csv is None or str(args.csv) == "-" else args.csv
     try:
         runs = load(path)

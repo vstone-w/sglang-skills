@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang Prefill 性能诊断"
+  short_description: "核验长输入吞吐和前缀命中，定位首 token 延迟与排队瓶颈"
+  default_prompt: "使用 $prefill-perf-tuning 分析这次长输入压测，检查缓存与首 token 时延，给出可验证的优化方案。"

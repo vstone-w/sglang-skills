@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang Decode 性能调优"
+  short_description: "核验解码吞吐与稳态窗口，分析投机验证、通信和调度的耗时"
+  default_prompt: "使用 $decode-perf-tuning 检查这组推理日志，解释吞吐变化，并给出兼顾延迟和模型质量的最小对照实验。"
