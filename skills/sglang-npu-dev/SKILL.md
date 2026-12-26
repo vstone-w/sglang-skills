@@ -1,13 +1,22 @@
 ---
 name: sglang-npu-dev
-description: SGLang Ascend NPU contributor workflow for feature design, code review, implementation, correctness, profiling and PRs. 面向 SGLang NPU 开发者的需求设计、框架复用与模块职责评审、算子与模型适配、缓存和调度改造、验证与提交规范。可独立用于方案评审、离线排查或完整交付。
+description: Design, implement and review SGLang changes across APIs, routing, scheduling, models, memory, distributed execution, kernels and multimodal generation, with Ascend NPU integration guidance. 适用于 SGLang 需求设计、模块复用、跨平台回归、精度、性能、profiling 与 PR。涉及 is_npu、torch_npu、sgl_kernel_npu、SGLANG_NPU_、设备导入、主机同步或图捕获时检查后端接入和补丁。
 ---
 
-# SGLang Ascend NPU 开发规范
+# SGLang 开发规范与 Ascend NPU 适配
 
-用于给 SGLang 增加或修改 Ascend 支持。适用于贡献者与评审人。遵循目标分支的 `AGENTS.md`、贡献指南、CI 和组件规则。本技能提供社区可复用的工作方法，具体模型、卡型、工具和指标按需求选择。文中的项目习惯不构成上游强制政策。
+供 SGLang 贡献者与评审人从需求设计到提交使用。先按所改子系统选择工作流。涉及 Ascend 时再应用平台专项检查。遵循目标分支和子项目的 `AGENTS.md`、贡献指南与 CI 规则。案例中的协作习惯、芯片、工具及指标不构成上游统一政策。
 
 [English contributor guide](references/contributing.en.md) · [可复制的设计与 PR 模板](assets/change-plan.md)
+
+## 按任务选择入口
+
+| 任务 | 从哪里开始 | 应交付什么 |
+| --- | --- | --- |
+| 新特性、缺陷或重构 | [SGLang 模块与数据流](references/sglang-map.md) → [架构设计](references/architecture.md) | 最小复现、第一处契约差异、复用方案、文件与函数清单 |
+| 涉及设备、后端或算子 | [Ascend 接入地图](references/repo-map.md) → [同步和数据搬运](references/host-sync.md) | 真实分发路径、支持条件、数据依赖、兼容回退 |
+| 评审已有 diff | [公共代码评审](references/shared-code-review.md) → [补丁自检](scripts/check_npu_patch.py) | 按影响排序的问题、证据和最小修复。区分本次引入与基线遗留 |
+| 正确性或性能排查 | 按下文证据矩阵查所属组件、实验与归档方法 | 可重复对照、原始证据、结论限度和未验证项 |
 
 ## 1. 先把需求写成可验证的行为
 
@@ -15,7 +24,7 @@ description: SGLang Ascend NPU contributor workflow for feature design, code rev
 
 **需求开发先读 [架构设计与模块职责](references/architecture.md)。写代码前交付以下设计要点。** 小修复可压缩为几句话。要求先确认方案时等待确认，已授权实现时按范围继续。
 
-1. 从入口沿真实调用链追到最终消费者和副作用。说明基类的设计意图、扩展点和不可破坏的契约。
+1. 从真实入口追到生产者、跨进程或设备边界、消费者、返回和清理。说明协议、基类或注册表的设计意图及必须保留的行为。
 2. 先给出复用现有框架的尝试。不能复用时列出具体输入、首个失败点、缺失的语义和源码位置。
 3. 逐模块列出职责、输入输出、状态所有者、修改文件和函数。公共改动单列，说明理由和影响范围。
 4. 比较传参、已有布局描述、继承或覆写、后端实现与算子内部处理。推荐一个方案，说明取舍和回退条件。
@@ -23,8 +32,9 @@ description: SGLang Ascend NPU contributor workflow for feature design, code rev
 
 ## 2. 让实现留在负责该语义的模块
 
-**先保证契约与模块职责正确，再最小化公共改动。** 不用一处少改几行换取另一层复制生命周期。跨后端共享的是语义和流程，设备特有的格式、寻址、算子与能力判断要在其所有者处收敛。
+**先保证契约与模块职责正确，再最小化公共改动。** 不用一处少改几行换取另一层复制生命周期。把协议兼容留在接口层，调度决策留在调度器，模型与算子分开表达数学和执行，设备特有的格式、寻址与能力判断在对应后端收敛。
 
+- 给每个新状态指定创建、更新、读取和释放的地方。明确它随进程、模型版本、请求、批次还是一次执行存活。考虑重试、取消、异常、并发和跨版本兼容。
 - 现有参数、Spec 或 metadata 能推导的值不重复传递。区分模型逻辑维度、物理布局、存储分配和每步有效范围。
 - 只有差异行为需要覆写。保留父类前后置条件和默认实现。避免新增散落的设备判断、隐式全局状态和无依据的硬件限制。
 - 每完成一条调用链，重新检查是否可删掉字段、钩子、重复计算、同步或拷贝。触及额外公共接口时回到设计清单并说明原因。
@@ -34,11 +44,15 @@ description: SGLang Ascend NPU contributor workflow for feature design, code rev
 
 | 变化 | 应给出的证据 |
 | --- | --- |
+| 协议、网关、分词与输出 | 旧客户端、缺省与非法参数、流式和非流式、重试及断连、错误传播、资源回收 |
+| 模型加载、权重更新与 LoRA | 权重映射、分片、旧格式、适配器隔离、版本一致性、更新失败和回滚 |
 | 参数、能力和路由 | 默认行为、合法与非法组合、缺少可选依赖、目标后端实际命中、关闭特性后的路径 |
 | 算子、量化和数据搬运 | 同输入参考结果、误差口径、dtype 与 stride、边界长度、padding、别名和实际设备路径 |
 | KV 池、缓存和生命周期 | 预算与实分配、命中与未命中、槽位复用、跨页、释放和重复执行后无旧状态泄漏 |
 | 模型和生成语义 | [服务和精度](references/accuracy.md) 中的分层验证。冒烟、固定输入对齐与任务级精度分别报告 |
 | 调度、通信和图 | 单卡与支持的并行配置、空闲 rank、动态批量、捕获与重放、跨桶恢复、通信顺序与回退 |
+| 多模态与扩散 | 编码和占位对齐、媒体缓存隔离、固定噪声下的中间结果、质量、时延和峰值显存 |
+| 依赖、可观测性与发布 | 干净安装、无可选依赖、指标口径、敏感字段、采集开销、旧版本兼容 |
 | 性能或资源优化 | [可比性能实验](references/benchmark.md) 和 [Profiling 与证据归档](references/profiling.md)。无采样结果用于比较，采样结果用于解释 |
 
 对不涉及的项目说明边界即可。记录未验证组合、失败样本和已知风险。只做离线定位时，区分静态可达、CPU 参考结果、历史设备证据和当前实测。
@@ -54,6 +68,7 @@ description: SGLang Ascend NPU contributor workflow for feature design, code rev
 - [ ] 能从真实输入追到最终消费者，说明要解决的问题和必须保留的默认行为。
 - [ ] 每个修改模块都有明确职责，公共变更能指出现有扩展点无法满足的具体契约。
 - [ ] 每个新增参数或覆写都有调用者和可验证的理由，没有重复维护同一个事实。
+- [ ] 涉及平台时已复核后端选择、顶层导入、同步和回退。可以用 `python3 "$SKILL/scripts/check_npu_patch.py" --base "$BASE"` 辅助复核 Python 补丁，见 [范围与用法](references/shared-code-review.md)。
 - [ ] 验证覆盖实际执行路径、关闭与回退路径，明确列出未测范围，证据能追溯到相应版本。
 - [ ] 可复现实验不依赖贡献者的私有路径、账号或设备，公开材料已脱敏。
 
@@ -63,4 +78,4 @@ description: SGLang Ascend NPU contributor workflow for feature design, code rev
 - [audit_run.py](scripts/audit_run.py) 离线核验 EvalScope GPQA Diamond 报告或原生 SGLang GSP 单轮 JSONL，支持可选的 DSpark 满载解码日志。
 - [audit_graph.py](scripts/audit_graph.py) 离线统计固定拓扑的单卡 Ascend prefill 图段、物理流和耗时。算子计数按案例中的内核命名匹配。
 
-两个脚本只依赖 Python 3.10+ 标准库，运行 `--help` 查看参数。无需安装其他技能。若已安装，通用贡献流程和深入的分阶段诊断可分别使用 `git-pr-workflow`、`prefill-perf-tuning`、`decode-perf-tuning`。
+三个脚本只依赖 Python 3.10+ 标准库，运行 `--help` 查看参数。补丁扫描的 `--base` 方式需要本地 Git。无需安装其他技能。若已安装，通用贡献流程和深入的分阶段诊断可分别使用 `git-pr-workflow`、`prefill-perf-tuning`、`decode-perf-tuning`。

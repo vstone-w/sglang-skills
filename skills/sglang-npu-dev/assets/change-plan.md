@@ -1,4 +1,4 @@
-# Ascend change proposal
+# SGLang change proposal and review
 
 Copy the relevant sections into the target repository's issue or PR template. Remove unused rows. Link a fixed revision and sanitized evidence.
 
@@ -15,6 +15,12 @@ Trace the public entry point to the actual producer, resource owner, device cons
 | Existing extension point | Input that exposes a gap | First violated contract and source location | Reuse, adapt, or leave unchanged |
 | --- | --- | --- | --- |
 | | | | |
+
+## Boundaries and failure paths
+
+- Which clients, processes, ranks, devices or storage systems exchange this data? Which versions can coexist?
+- Who creates, updates and releases each new state? What remains valid after reordering, retry, cancellation or reload?
+- Where is the commit point? How are partial results, late messages and rollback handled?
 
 ## Ownership and patch map
 
@@ -35,6 +41,14 @@ Trace the public entry point to the actual producer, resource owner, device cons
 | Relevant fallback or other backend | | | | |
 
 Record commands, raw logs, error counts and untested paths. For performance, separate unprofiled measurements from trace analysis. For output differences, give the first differing position, reproduction status and remaining uncertainty.
+
+## Platform review, if applicable
+
+| Shared path or finding | Caller and affected backends | Why existing dispatch or a CPU mirror cannot cover it | Evidence or action |
+| --- | --- | --- | --- |
+| | | | |
+
+Check optional imports, host waits, feature selection and fallback. Record why retained findings are safe. Separate code introduced here from existing issues.
 
 ## Delivery
 

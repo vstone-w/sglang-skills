@@ -1,6 +1,22 @@
-# SGLang Ascend contributor guide
+# SGLang contributor guide with Ascend integration checks
 
 Use the [proposal template](../assets/change-plan.md) for both human review and agent-assisted development. Follow the rules of the target revision. This guide is reusable across models, devices, forks and CI setups. It does not establish upstream policy.
+
+## Locate the change
+
+Use the [SGLang subsystem map](sglang-map.md) to trace the serving path on the target revision. A typical Python generation request passes through protocol adaptation, tokenization and IPC, scheduling, a worker and model runner, model execution and sampling, then output processing and request retirement. Trace the real path separately for an offline Engine, Rust service, split prefill and decode, embeddings, multimodal inputs or diffusion.
+
+| Change | Find the first owner | Check at the boundary |
+| --- | --- | --- |
+| API or router | Protocol adapters, router workers and routing policies | Old clients, defaults, streaming, retries, cancellation and duplicate delivery |
+| Scheduling or cache | Request state, scheduler, batch mapping, allocator and storage | Reordering, preemption, recovery, lifetime of async copies and exactly one release |
+| Loading, quantization or adapters | Loader, format descriptor, model, per-rank update and adapter selection | Checkpoint compatibility, sharding, stale state, partial failures and rollback |
+| Distributed execution | Parallel groups, routing, expert dispatch and combine | Idle ranks, consistent collective order, skew and inverse mappings |
+| Sampling and output | Logits, grammar, verifier, detokenizer and protocol renderer | Ties, stop conditions, token probabilities, stream fragments and final accounting |
+| Multimodal and diffusion | Media processing, feature mapping, independent generation pipeline | Input order, cache identity, encoding, reproducible latent steps and quality |
+| Infrastructure | Metrics, packaging, CI or external operator releases | Disabled instrumentation, build/runtime versions, optional dependencies and discovery |
+
+Record who owns the state before and after each asynchronous handoff. Explain what happens if cancellation, a late result or a version change races with completion. For example, if a streamed request leaks after disconnect, first find where the abort stops propagating. Reuse the existing retirement path and verify exactly one release.
 
 ## Design before implementation
 
@@ -25,6 +41,12 @@ For instance, if a new packed KV format changes bytes per row, let the existing 
 For a different example, consider adding an Ascend fused residual plus normalization path. The model owns residual ordering and returned values. The backend selects the implementation based on supported inputs. The kernel owns strides, accumulation and writes. Prefer an existing operator interface. If the fused operator mutates a residual still read by another consumer, give the aliasing counterexample and keep that case on the reference path. Check non-contiguous inputs, odd widths, dtype, zero rows and both returned tensors with the original tolerances. Do not change model math to fit the kernel.
 
 Repeat the ownership and reuse check while implementing and again on the final diff. Remove duplicate metadata, pass-through hooks and unnecessary platform tests. Explain every remaining shared change.
+
+## Ascend-specific review
+
+Follow the [backend map](repo-map.md) from the existing registry, factory or platform hook to the real consumer before adding a device check. Prefer one dispatch path and lazy dependencies. A method on a base class may not be used by a particular pool or runner.
+
+For Python changes run `python3 "$SKILL/scripts/check_npu_patch.py" --base "$BASE"` in the target SGLang repository. Set `SKILL` to the installed skill directory and `BASE` to the comparison ref. This checks committed changes since the merge base. Pipe staged or working-tree diffs separately. Review every SYNC, BRANCH and IMPORT finding plus the SHARED file list. Inspect implicit scalar reads, variable shapes and async copy lifetimes in the actual path. The scanner cannot infer tensor placement or verify other languages. See the [review checklist](shared-code-review.md) and [host synchronization guide](host-sync.md).
 
 ## Evidence and review
 

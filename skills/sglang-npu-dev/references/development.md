@@ -26,6 +26,8 @@ git diff --stat "$BASE"...HEAD
 
 ## 提交与核验
 
+涉及公共代码和设备后端时按 [公共代码评审](shared-code-review.md) 检查完整 diff。用 [补丁自检工具](../scripts/check_npu_patch.py) 筛查 Python 中的同步、分支、导入与公共文件，逐条核实。其他语言按对应子项目的构建、兼容性和测试要求验证。
+
 1. 明确每个修改文件的归属和必要性。检查 `git diff`、`git diff --cached` 和 `git diff --check`，只 stage 自己的文件或代码块。已暂存的他人内容也不能进入本次提交。
 2. 按目标仓库规定执行检查。SGLang 在仓库根用 `pre-commit run --files <本次文件列表>`，包含新增文件。钩子改写后看 diff、重新暂存并复跑到通过。用户指定先 commit 再检查时，push 前确认最终提交与通过检查的树一致。记录适用的 CPU 测试命令、通过数、跳过项和环境限制。
 3. 核对提交者和远端均属当前贡献者授权的身份。沿用已配置身份，不全局改写 Git 配置。本协作流程建议每笔 commit 消息最多两行，按目标仓库保留必需的签署信息。SGLang PR 按仓库模板采用如 `[Perf] [NPU] deepseek-v4.1: Capture bounded prefill attention` 的标题。提交历史收敛、rebase 或改写已发布提交只在任务要求时做，保护其他作者的提交。
