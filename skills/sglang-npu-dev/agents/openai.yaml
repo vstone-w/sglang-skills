@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang 开发规范与 Ascend NPU 适配"
+  short_description: "贯穿服务、调度、模型、分布式、算子和多模态的设计、实现与评审规范"
+  default_prompt: "使用 $sglang-npu-dev 评审这项 SGLang 需求。沿实际入口追踪数据、进程和资源生命周期，明确模块职责与复用方案，再列出最小修改点和回归证据。涉及 Ascend 时补充平台接入、主机同步与其他后端检查。"
