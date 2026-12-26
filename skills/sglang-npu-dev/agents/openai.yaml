@@ -1,0 +1,4 @@
+interface:
+  display_name: "SGLang NPU 开发规范"
+  short_description: "从需求设计、模块职责与框架复用到精度性能验证和社区 PR 评审"
+  default_prompt: "使用 $sglang-npu-dev 先设计这项 NPU 能力，审视模块职责与可复用接口，再列出修改点和验证矩阵。"
